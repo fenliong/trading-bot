@@ -13,7 +13,7 @@ app = Flask(__name__)
     
 fichier = "journal_trades.csv"
 
-GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyVUSrnvHzkFTyuMqZfjEvXbOe2_bkFRsCYbdtfXuR3MZgGJePgh5vF9-eqeHnCeDCq/exec"
+GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbz9Qse24a96wO01reEo-bpOPi-GwWY3s_tujPEEdEg2fFo6eoej7IhpqvD6jYXq2MQ8/exec"
 
 GOOGLE_SCRIPT_SECRET = os.getenv("GOOGLE_SCRIPT_SECRET", "").strip()
 
