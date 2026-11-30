@@ -3431,6 +3431,58 @@ QROS_QUEUE_WORKER_ID = (
     or "railway-worker"
 )
 
+QROS_GOOGLE_EVENT_POST_LIMIT = int(os.getenv("QROS_GOOGLE_EVENT_POST_LIMIT", "0"))
+if QROS_GOOGLE_EVENT_POST_LIMIT < 0:
+    raise ValueError("QROS_GOOGLE_EVENT_POST_LIMIT must be nonnegative")
+
+
+def qros_queue_authorize_google_attempt(delivery_event_key, worker_id,
+                                      claimed_at, lease_seconds=360):
+    if not qros_queue_renew_lease(delivery_event_key, worker_id, claimed_at,
+                                lease_seconds=lease_seconds):
+        return False
+    if QROS_GOOGLE_EVENT_POST_LIMIT == 0:
+        return True
+    connection = sqlite3.connect(QROS_QUEUE_DB_PATH, timeout=30)
+    try:
+        connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("BEGIN IMMEDIATE")
+        owned = connection.execute(
+            "SELECT 1 FROM qros_delivery_queue WHERE delivery_event_key=? "
+            "AND status='PROCESSING' AND worker_id=? AND claimed_at=? "
+            "AND lease_until > ?",
+            (delivery_event_key, worker_id, claimed_at, qros_queue_now_iso())
+        ).fetchone()
+        if not owned:
+            connection.rollback()
+            return False
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS qros_google_dispatch_budget ("
+            "delivery_event_key TEXT PRIMARY KEY, "
+            "used INTEGER NOT NULL CHECK(used>=0), "
+            "post_limit INTEGER NOT NULL CHECK(post_limit>0))")
+        connection.execute(
+            "INSERT OR IGNORE INTO qros_google_dispatch_budget VALUES (?,0,?)",
+            (delivery_event_key, QROS_GOOGLE_EVENT_POST_LIMIT))
+        # Lowering the configured limit applies immediately; a later increase
+        # cannot replenish an existing event's budget.
+        connection.execute(
+            "UPDATE qros_google_dispatch_budget SET post_limit=MIN(post_limit,?) "
+            "WHERE delivery_event_key=?",
+            (QROS_GOOGLE_EVENT_POST_LIMIT, delivery_event_key))
+        reserved = connection.execute(
+            "UPDATE qros_google_dispatch_budget SET used=used+1 "
+            "WHERE delivery_event_key=? AND used<post_limit",
+            (delivery_event_key,)).rowcount == 1
+        connection.commit()
+        # Reservation precedes the HTTP dispatch: a crash can lose delivery,
+        # but cannot replenish a committed slot after restart/lease recovery.
+        return reserved
+    finally:
+        connection.close()
+
+
 def qros_queue_process_one_pending():
 
     claim_result = qros_queue_claim_one_ready(
@@ -3510,7 +3562,7 @@ def qros_queue_process_one_pending():
         send_to_google_with_retry(
             google_payload,
             before_attempt=lambda:
-                qros_queue_renew_lease(
+                qros_queue_authorize_google_attempt(
                     delivery_event_key,
                     row["worker_id"],
                     row["claimed_at"],
