@@ -1,6 +1,7 @@
 from flask import Flask, request, send_file, jsonify
 import csv
 import json
+import re
 import os
 import hmac
 import sqlite3
@@ -3561,6 +3562,7 @@ def qros_queue_process_one_pending():
     delivery_result = (
         send_to_google_with_retry(
             google_payload,
+            delivery_event_key=delivery_event_key,
             before_attempt=lambda:
                 qros_queue_authorize_google_attempt(
                     delivery_event_key,
@@ -4569,196 +4571,69 @@ def qros_health_endpoint():
         "queue": classification["queue"]
     }), 200
 
-def send_to_google_with_retry(
-    google_payload,
-    max_attempts=3,
-    before_attempt=None
-):
+def qros_delivery_log(event, delivery_event_key, **fields):
+    key = delivery_event_key if isinstance(delivery_event_key, str) else ""
+    if not re.fullmatch(r"[A-Za-z0-9_.:|\-]{1,200}", key):
+        key = "UNAVAILABLE"
+    # Call sites supply only bounded counters and controlled status constants.
+    safe = {"event": event, "delivery_event_key": key}
+    safe.update(fields)
+    print("QROS_DELIVERY " + json.dumps(safe, sort_keys=True), flush=True)
 
-    retry_delays = [2, 5]
+
+def send_to_google_with_retry(google_payload, max_attempts=3, before_attempt=None,
+                            delivery_event_key=None):
+    # Destination remains the existing production constant in the host module.
+    if max_attempts not in (1, 2, 3):
+        raise ValueError("INVALID_ATTEMPT_COUNT")
     last_error = None
-
     for attempt in range(1, max_attempts + 1):
-
         if before_attempt is not None:
-
             try:
-                before_attempt_ok = bool(
-                    before_attempt()
-                )
-            except Exception as exc:
-                print(
-                    "QROS_DELIVERY BEFORE_ATTEMPT_ERROR "
-                    f"ATTEMPT={attempt} "
-                    f"ERROR={exc}",
-                    flush=True
-                )
-
-                return {
-                    "delivered": False,
-                    "attempts": attempt - 1,
-                    "status":
-                        "BEFORE_ATTEMPT_GUARD_ERROR",
-                    "error": str(exc)
-                }
-
-            if not before_attempt_ok:
-                print(
-                    "QROS_DELIVERY BEFORE_ATTEMPT_REJECTED "
-                    f"ATTEMPT={attempt}",
-                    flush=True
-                )
-
-                return {
-                    "delivered": False,
-                    "attempts": attempt - 1,
-                    "status":
-                        "BEFORE_ATTEMPT_GUARD_REJECTED",
-                    "error":
-                        "BEFORE_ATTEMPT_GUARD_REJECTED"
-                }        
+                allowed = bool(before_attempt())
+            except Exception:
+                qros_delivery_log("GUARD_ERROR", delivery_event_key, attempt=attempt)
+                return {"delivered": False, "attempts": attempt - 1,
+                        "status": "BEFORE_ATTEMPT_GUARD_ERROR",
+                        "error": "BEFORE_ATTEMPT_GUARD_ERROR"}
+            if not allowed:
+                qros_delivery_log("GUARD_REJECTED", delivery_event_key, attempt=attempt)
+                return {"delivered": False, "attempts": attempt - 1,
+                        "status": "BEFORE_ATTEMPT_GUARD_REJECTED",
+                        "error": "BEFORE_ATTEMPT_GUARD_REJECTED"}
         try:
-
-            print(
-                f"QROS_DELIVERY ATTEMPT={attempt}/{max_attempts}",
-                flush=True
-            )
-                
-            response = requests.post(
-                GOOGLE_SCRIPT_URL,
-                json=google_payload,
-                timeout=(10, 90)
-            )
-
-            print(
-                f"QROS_DELIVERY HTTP_STATUS={response.status_code}",
-                flush=True
-            )
-
-            print(
-                f"QROS_DELIVERY RESPONSE={response.text}",
-                flush=True
-            )
-
-            if 200 <= response.status_code < 300:
-
+            qros_delivery_log("ATTEMPT", delivery_event_key, attempt=attempt, maximum=max_attempts)
+            response = requests.post(GOOGLE_SCRIPT_URL, json=google_payload, timeout=(10, 90))
+            code = response.status_code
+            qros_delivery_log("HTTP_STATUS", delivery_event_key, attempt=attempt, http_status=code)
+            if 200 <= code < 300:
                 try:
-                    response_payload = response.json()
+                    body = response.json()
                 except ValueError:
-                    response_payload = {}
-
-                qros_status = str(
-                    response_payload.get("status", "")
-                ).strip()
-
-                if qros_status in (
-                    "SUCCESS",
-                    "DUPLICATE_ALREADY_ACCEPTED"
-                ):
-
-                    print(
-                        "QROS_DELIVERY CONFIRMED "
-                        f"ATTEMPT={attempt} "
-                        f"STATUS={qros_status}",
-                        flush=True
-                    )
-
-                    return {
-                        "delivered": True,
-                        "attempts": attempt,
-                        "status": qros_status,
-                        "http_status": response.status_code
-                    }
-
-                last_error = (
-                    "UNEXPECTED_QROS_ACK:"
-                    + qros_status
-                )
-
-                print(
-                    "QROS_DELIVERY UNEXPECTED_ACK "
-                    f"ATTEMPT={attempt} "
-                    f"STATUS={qros_status}",
-                    flush=True
-                )
-
-            elif response.status_code >= 500:
-
-                last_error = (
-                    "GOOGLE_HTTP_"
-                    + str(response.status_code)
-                )
-
+                    body = None
+                raw_status = body.get("status") if isinstance(body, dict) else None
+                status = raw_status.strip() if isinstance(raw_status, str) else None
+                if status in ("SUCCESS", "DUPLICATE_ALREADY_ACCEPTED"):
+                    qros_delivery_log("CONFIRMED", delivery_event_key, attempt=attempt, status=status)
+                    return {"delivered": True, "attempts": attempt, "status": status, "http_status": code}
+                last_error = "UNEXPECTED_QROS_ACK"
+            elif code >= 500:
+                last_error = "GOOGLE_HTTP_" + str(code)
             else:
-
-                print(
-                    "QROS_DELIVERY PERMANENT_HTTP_FAILURE "
-                    f"STATUS={response.status_code}",
-                    flush=True
-                )
-
-                return {
-                    "delivered": False,
-                    "attempts": attempt,
-                    "status": "PERMANENT_HTTP_FAILURE",
-                    "http_status": response.status_code,
-                    "error": response.text
-                }
-
-        except requests.Timeout as exc:
-
-            last_error = (
-                "TIMEOUT:"
-                + str(exc)
-            )
-
-            print(
-                "QROS_DELIVERY TIMEOUT "
-                f"ATTEMPT={attempt}",
-                flush=True
-            )
-
-        except requests.RequestException as exc:
-
-            last_error = (
-                "REQUEST_ERROR:"
-                + str(exc)
-            )
-
-            print(
-                "QROS_DELIVERY REQUEST_ERROR "
-                f"ATTEMPT={attempt} "
-                f"ERROR={exc}",
-                flush=True
-            )
-
+                qros_delivery_log("PERMANENT_HTTP_FAILURE", delivery_event_key, attempt=attempt, http_status=code)
+                return {"delivered": False, "attempts": attempt, "status": "PERMANENT_HTTP_FAILURE",
+                        "http_status": code, "error": "GOOGLE_HTTP_" + str(code)}
+        except requests.Timeout:
+            last_error = "TIMEOUT"
+        except requests.RequestException:
+            last_error = "REQUEST_ERROR"
+        qros_delivery_log("ATTEMPT_FAILED", delivery_event_key, attempt=attempt, reason=last_error)
         if attempt < max_attempts:
-
-            delay = retry_delays[
-                attempt - 1
-            ]
-
-            print(
-                "QROS_DELIVERY RETRY_SCHEDULED "
-                f"IN={delay}s",
-                flush=True
-            )
-
+            delay = (2, 5)[attempt - 1]
+            qros_delivery_log("RETRY_SCHEDULED", delivery_event_key, attempt=attempt, delay_seconds=delay)
             time.sleep(delay)
+    return {"delivered": False, "attempts": max_attempts, "status": "DELIVERY_FAILED", "error": last_error}
 
-    print(
-        "QROS_DELIVERY FAILED "
-        f"ATTEMPTS={max_attempts} "
-        f"LAST_ERROR={last_error}",
-        flush=True
-    )
-
-    return {
-        "delivered": False,
-        "attempts": max_attempts,
-        "status": "DELIVERY_FAILED",
-        "error": last_error
-    }
     
 def process_webhook_background(data):
     try:
